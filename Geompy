@@ -1,0 +1,322 @@
+import numpy as np, math
+
+TAU = 2 * math.pi
+GOLDEN = math.pi * (3 - math.sqrt(5))
+
+
+def smooth(a, b, x):
+    t = np.clip((np.asarray(x, float) - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def mixc(a, b, t):
+    t = np.asarray(t, float)[..., None]
+    return np.asarray(a, float) * (1 - t) + np.asarray(b, float) * t
+
+
+def nrmz(v):
+    return v / (np.linalg.norm(v, axis=-1, keepdims=True) + 1e-9)
+
+
+def sheet_normals(g):
+    du = np.gradient(g, axis=1)
+    ds = np.gradient(g, axis=0)
+    return nrmz(np.cross(ds, du))
+
+
+class Cloud:
+    def __init__(self):
+        self.P, self.N, self.C, self.one, self.act, self.spark = [], [], [], [], [], []
+
+    def add(self, pos, nrm, col, one=False, act=(0, 0), spark=0.0, rng=None):
+        pos = pos.reshape(-1, 3)
+        n = len(pos)
+        self.P.append(pos.astype(np.float32))
+        self.N.append(nrmz(nrm.reshape(-1, 3)).astype(np.float32))
+        self.C.append(np.clip(col.reshape(-1, 3), 0, 1).astype(np.float32))
+        self.one.append(np.full(n, one))
+        a0, a1 = act
+        self.act.append((a0 + (a1 - a0) * rng.random(n)).astype(np.float32))
+        self.spark.append((rng.random(n) < spark))
+
+    def finish(self):
+        d = {k: np.concatenate(v) for k, v in dict(P=self.P, N=self.N, C=self.C, one=self.one, act=self.act, spark=self.spark).items()}
+        return d
+
+
+def frame_of(axis, spin):
+    axis = axis / np.linalg.norm(axis)
+    ref = np.array([0, 0, 1.0]) if abs(axis[2]) < 0.9 else np.array([1.0, 0, 0])
+    e1 = np.cross(axis, ref); e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis, e1)
+    c, s = math.cos(spin), math.sin(spin)
+    return np.stack([e1 * c + e2 * s, axis, -e1 * s + e2 * c])
+
+
+# ---------------------------------------------------------------- rose
+def rose_template(rng, spacing=0.04, petals=17):
+    pts, nrm, tone, ks = [], [], [], []
+    for k in range(petals):
+        q = k / (petals - 1)
+        reach = 0.95 + 0.22 * q
+        span = 1.35 - 0.50 * q
+        ns = max(6, int(0.75 * reach / spacing))
+        nu = max(6, int(2 * span * (0.25 + 0.75 * q) * 1.0 / spacing * 1.15))
+        s = np.linspace(0.25, 1.0, ns)[:, None]
+        u = np.linspace(-1, 1, nu)[None]
+        lean = math.radians(3 + 62 * q ** 1.15)
+        curl = 0.55 * q * smooth(0.62, 1.0, s)
+        edge = 1.0 - 0.20 * np.abs(u) ** 2.6
+        radius = 0.035 + 0.11 * q + reach * s * edge * math.sin(lean) * 0.80 + 0.11 * curl + 0.03 * u * (1 - 0.4 * q)
+        height = (reach * s * edge * math.cos(lean) - (1.0 - 0.12 * q) * 0.09 * curl + 0.06 * (1 - q)) * 0.55
+        ang = GOLDEN * k + u * span
+        g = np.stack([radius * np.cos(ang) + 0 * s, height + 0 * u, radius * np.sin(ang) + 0 * s], axis=-1)
+        n = sheet_normals(g)
+        t = 0.22 * q + 0.55 * smooth(0.45, 1.0, s) + 0.12 * math.sin(k * 2.1) + 0 * u
+        t = t + 0.08 * np.abs(u) ** 3
+        pts.append(g.reshape(-1, 3)); nrm.append(n.reshape(-1, 3)); tone.append(t.reshape(-1))
+    P = np.concatenate(pts); N = np.concatenate(nrm); T = np.concatenate(tone)
+    P = P / np.linalg.norm(P[:, [0, 2]], axis=1).max()
+    return P, N, T
+
+
+# ---------------------------------------------------------------- lily
+def lily_template(rng, spacing=0.018):
+    pts, nrm, cols = [], [], []
+    for i in range(6):
+        inner = i % 2 == 1
+        phi = i * math.pi / 3 + (0.08 if inner else 0)
+        L = 0.92 if inner else 1.0
+        W = 0.24 if inner else 0.20
+        ns = int(L / spacing); nu = int(2 * W / spacing * 1.6)
+        s = np.linspace(0.02, 1.0, ns)[:, None]
+        u = np.linspace(-1, 1, nu)[None]
+        alpha = math.radians(18 + (8 if inner else 0)) + math.radians(100) * s ** 1.1
+        ds = L / ns
+        r = np.cumsum(np.sin(alpha) * ds, axis=0)
+        h = np.cumsum(np.cos(alpha) * ds, axis=0)
+        w = W * np.clip(np.sin(math.pi * np.clip(s, 0, 1) ** 0.75) ** 0.85, 0.03, 1) * (1 + 0.1 * np.sin(s * 20 + i))
+        wavy = 0.015 * np.sin(s * 26 + i * 2) * np.abs(u)
+        er = np.array([math.cos(phi), 0, math.sin(phi)]); et = np.array([-math.sin(phi), 0, math.cos(phi)])
+        cup = 0.55 * w * u ** 2 - 0.0
+        rr = r + 0 * u
+        g = (rr[..., None] * er + (h + cup + wavy)[..., None] * np.array([0, 1, 0]) + (w * u)[..., None] * et)
+        n = sheet_normals(g)
+        au = np.abs(u)
+        deep = np.array([212, 30, 105]) / 255; pale = np.array([252, 222, 236]) / 255; throat = np.array([232, 240, 200]) / 255
+        c = mixc(deep, pale, smooth(0.30, 0.92, au) * (0.55 + 0.45 * smooth(0.0, 0.5, s)))
+        c = mixc(c, np.array([255, 200, 222]) / 255, 0.5 * np.exp(-(u / 0.12) ** 2) * smooth(0.1, 0.9, s))
+        c = mixc(c, pale, smooth(0.78, 1.0, s) * 0.55)
+        c = mixc(c, throat, smooth(0.28, 0.0, s) * 0.9)
+        # spots
+        rnd = rng.random(s.shape[:1] + u.shape[1:])
+        spot = (rnd > 0.965) & (s < 0.72) & (au < 0.8)
+        c[spot] = np.array([150, 10, 70]) / 255
+        dots = (rnd < 0.012) & (s < 0.8)
+        c[dots] = np.array([255, 235, 245]) / 255
+        # ridge/shading
+        c = c * (0.88 + 0.12 * np.cos(u * 3))[..., None]
+        pts.append(g.reshape(-1, 3)); nrm.append(n.reshape(-1, 3)); cols.append(c.reshape(-1, 3))
+    # stamens
+    for i in range(6):
+        phi = i * math.pi / 3 + 0.3 + 0.15 * math.sin(i * 3)
+        t = np.linspace(0, 1, 70)[:, None]
+        rad = 0.05 + 0.40 * t ** 1.3
+        hh = 0.08 + 0.55 * t - 0.35 * t ** 2.2
+        p = np.concatenate([rad * math.cos(phi), hh, rad * math.sin(phi)], axis=1)
+        for d in range(4):
+            jit = rng.normal(0, 0.007, p.shape)
+            pts.append(p + jit); nrm.append(np.tile([0, 1, 0.3], (len(p), 1))); cols.append(np.tile(np.array([228, 232, 190]) / 255, (len(p), 1)))
+        tip = p[-1]
+        tdir = p[-1] - p[-4]; tdir /= np.linalg.norm(tdir)
+        m = 160
+        ta = np.linspace(-0.5, 0.5, m)[:, None]
+        ap = tip + tdir * ta * 0.20 + rng.normal(0, 0.020, (m, 3)) * np.array([1, 1, 1])
+        pts.append(ap); nrm.append(rng.normal(0, 1, (m, 3))); cols.append(np.tile(np.array([238, 108, 24]) / 255, (m, 1)))
+    # pistil
+    t = np.linspace(0, 1, 60)[:, None]
+    p = np.concatenate([0.03 * t, 0.06 + 0.7 * t, 0.0 * t], axis=1)
+    pts.append(p + rng.normal(0, 0.005, p.shape)); nrm.append(np.tile([0, 1, 0], (60, 1))); cols.append(np.tile(np.array([215, 225, 175]) / 255, (60, 1)))
+    P = np.concatenate(pts); N = np.concatenate(nrm); C = np.concatenate(cols)
+    scale = 1.0 / np.linalg.norm(P[:, [0, 2]], axis=1).max()
+    return P * scale, N, C
+
+
+# ---------------------------------------------------------------- paper cone + bow
+def paper(rng, spacing=0.0065):
+    cl = Cloud()
+    stops = np.array([0, .10, .17, .5, 1.0, 1.12])
+    radii = np.array([0.15, 0.115, 0.17, 0.55, 1.03, 1.12])
+    heights = np.array([-1.08, -0.95, -0.82, -0.30, 0.34, 0.42])
+    PD = np.array([178, 62, 92]) / 255; PL = np.array([246, 150, 172]) / 255
+    for layer, (corners, turn, gap) in enumerate(((5, 0.2, 0.0), (6, 0.75, 0.05))):
+        a = np.linspace(0, TAU, int(TAU * 1.0 / spacing), endpoint=False)[None]
+        s = np.linspace(0, 1, int(1.55 / spacing))[:, None]
+        wedge = np.abs(((a / TAU * corners + turn) % 1.0) * 2 - 1)
+        q = s * (0.84 + (0.25 - 0.05 * layer) * wedge ** 1.2)
+        fold = np.sin(a * corners * 3 + 1.4 * layer) * 0.5 * np.sin(a * corners * 5 + 2.0)
+        r = np.interp(q, stops, radii) + gap * smooth(0.2, 0.8, q)
+        r = r * (1 + 0.040 * fold * smooth(0.02, 0.35, q) * (1 - 0.45 * q) + 0.05 * fold * wedge ** 1.2)
+        y = np.interp(q, stops, heights) - 0.04 * layer * smooth(0.3, 0.9, q)
+        g = np.stack([r * np.sin(a), y, r * np.cos(a)], axis=-1)
+        tone = 0.62 + 0.10 * fold + 0.22 * smooth(0.35, 1.0, s) - 0.45 * np.exp(-((q - 0.14) / 0.06) ** 2)
+        col = mixc(PD, PL, np.clip(tone, 0, 1))
+        col = mixc(col, np.array([255, 226, 232]) / 255, 0.75 * smooth(0.965, 0.99, s))
+        col = col * (1 - 0.18 * layer)
+        n = sheet_normals(g)
+        # make normals face outward
+        outw = np.stack([np.sin(a) + 0 * s, 0.25 + 0 * s + 0 * a, np.cos(a) + 0 * s], axis=-1)
+        sg = np.sign((n * outw).sum(-1, keepdims=True)); sg[sg == 0] = 1
+        n = n * sg
+        cl.add(g, n, col, one=True, act=(0.5, 0.5), rng=rng)
+        yy = g[..., 1].reshape(-1)
+        # activation by height
+        k = len(cl.act) - 1
+        cl.act[k] = (0.15 + 1.9 * smooth(-1.1, 0.5, yy) + 0.25 * rng.random(len(yy))).astype(np.float32)
+    # bow
+    ytie = -0.80
+    ca = cream = np.array([244, 232, 232]) / 255
+    ra = float(np.interp(0.17, stops, radii)) + 0.025
+    a = np.linspace(0, TAU, 700)[:, None]; yv = np.linspace(ytie - 0.05, ytie + 0.05, 14)[None]
+    g = np.stack([ra * np.sin(a) + 0 * yv, yv + 0 * a, ra * np.cos(a) + 0 * yv], axis=-1)
+    n = np.stack([np.sin(a) + 0 * yv, 0 * yv + 0 * a, np.cos(a) + 0 * yv], axis=-1)
+    col = np.tile(ca, g.shape[:2] + (1,)) * (0.9 + 0.1 * np.sin(a * 40))[..., None]
+    P = [g.reshape(-1, 3)]; N = [n.reshape(-1, 3)]; C = [col.reshape(-1, 3)]
+    for sgn in (-1, 1):
+        t = np.linspace(0, TAU, 360)[:, None]
+        for tube in np.linspace(0, TAU, 12, endpoint=False):
+            cx = sgn * 0.20 + 0.16 * np.cos(t) * 1.0
+            cy = ytie + 0.02 + 0.10 * np.sin(t)
+            tr = 0.028
+            p = np.concatenate([cx, cy + tr * np.cos(tube) * 0.8, ra + 0.04 + tr * np.sin(tube) + 0 * t], axis=1)
+            P.append(p); N.append(np.tile([0, 0.3, 1.0], (len(p), 1)));
+            C.append(np.tile(ca * (0.85 + 0.15 * math.sin(tube)), (len(p), 1)))
+    # knot
+    kk = rng.normal(0, 1, (900, 3)); kk = nrmz(kk) * np.array([0.065, 0.075, 0.05])
+    P.append(kk + np.array([0, ytie + 0.02, ra + 0.05])); N.append(kk); C.append(np.tile(ca, (900, 1)))
+    # tails
+    for sgn in (-1, 1):
+        t = np.linspace(0, 1, 90)[:, None]; w = np.linspace(-1, 1, 12)[None]
+        cx = sgn * (0.03 + 0.20 * t); cy = ytie - 0.02 - 0.34 * t
+        px = cx + w * 0.032 * (1 + 0.5 * t) * np.cos(sgn * 0.4); py = cy + 0 * w; pz = ra + 0.05 - 0.05 * t + 0 * w + 0.01 * np.sin(t * 9)
+        g = np.stack([px + 0 * w, py + 0 * w, pz], axis=-1)
+        P.append(g.reshape(-1, 3)); N.append(np.tile([0, 0, 1.0], (g.size // 3, 1)))
+        C.append(np.tile(ca * 0.97, (g.size // 3, 1)))
+    P = np.concatenate(P); N = np.concatenate(N); C = np.concatenate(C)
+    cl.add(P, N, C, one=False, act=(1.1, 1.9), rng=rng)
+    return cl
+
+
+# ---------------------------------------------------------------- bouquet
+DOME_C = np.array([0, 0.30, 0.0])
+HERO_AXIS = np.array([0, 0.5, 0.866])
+
+
+def build(seed=5):
+    rng = np.random.default_rng(seed)
+    cl = paper(rng)
+    # candidate directions on cap
+    n = 9000
+    i = np.arange(n) + 0.5
+    cosv = 1 - i / n * (1 - math.cos(1.95))
+    th = np.arccos(cosv); ph = GOLDEN * i * 1.0
+    cand = np.stack([np.sin(th) * np.cos(ph), cosv, np.sin(th) * np.sin(ph)], axis=1)
+    # bias: only keep camera-facing hemisphere more densely (back is hidden anyway)
+    keep = cand[:, 2] > -0.35
+    cand = cand[keep]
+    cand = cand[rng.permutation(len(cand))]
+    # prefer the lilies near rim/sides and front
+    lilies = [HERO_AXIS / np.linalg.norm(HERO_AXIS)]
+    want = [np.array(v) for v in ([-0.80, 0.55, 0.45], [0.82, 0.50, 0.40], [-0.35, 0.93, 0.10], [0.38, 0.9, 0.2], [-0.95, 0.15, 0.4],
+                                  [0.95, 0.1, 0.35], [0.05, -0.02, 1.0], [-0.55, 0.15, 0.9], [0.6, 0.2, 0.85], [0.1, 0.99, -0.2])]
+    for v in want:
+        v = v / np.linalg.norm(v)
+        if all(np.arccos(np.clip(v @ l, -1, 1)) > 0.60 for l in lilies):
+            lilies.append(v)
+    roses = []
+    for v in cand:
+        if all(np.arccos(np.clip(v @ l, -1, 1)) > 0.33 for l in lilies) and all(np.arccos(np.clip(v @ r, -1, 1)) > 0.235 for r in roses):
+            roses.append(v)
+    print("lilies", len(lilies), "roses", len(roses)); R_=np.array(roses); print("z>0.5:", (R_[:,2]>0.5).sum(), "y>0.7:", (R_[:,1]>0.7).sum(), "mean y", R_[:,1].mean())
+
+    # greens: dome filler
+    m = 60000
+    gv = nrmz(rng.normal(0, 1, (m, 3)))
+    gv = gv[gv[:, 1] > -0.4]
+    gp = DOME_C + gv * 0.90 * (0.97 + 0.03 * rng.random((len(gv), 1)))
+    gc = np.array([26, 56, 36]) / 255 * (0.85 + 0.3 * rng.random((len(gv), 1)))
+    cl.add(gp, gv, gc, one=True, act=(1.8, 3.2), rng=rng)
+
+    # leaves sticking out
+    for _ in range(40):
+        d = nrmz(rng.normal(0, 1, 3)); d[1] = abs(d[1]) * 0.8 + 0.1; d[2] = abs(d[2]) * 0.8 + 0.2
+        d = d / np.linalg.norm(d)
+        if d[2] > 0.55 and d[1] < 0.95 and abs(d[0]) < 0.8: continue
+        s = np.linspace(0, 1, 40)[:, None]; u = np.linspace(-1, 1, 14)[None]
+        w = 0.07 * np.sin(math.pi * s ** 0.8)
+        fr = frame_of(d, rng.random() * TAU)
+        L = 0.4 + 0.2 * rng.random()
+        loc = np.stack([0.15 * s * s * L + 0 * u, s * L + 0 * u, w * u + 0 * s], axis=-1)
+        pos = DOME_C + d * 0.95 + loc @ fr
+        nn = sheet_normals(pos)
+        cc = mixc(np.array([30, 70, 42]) / 255, np.array([95, 140, 90]) / 255, 0.5 * np.exp(-(u / 0.15) ** 2) + 0 * s) * (0.8 + 0.4 * rng.random())
+        cl.add(pos, nn, cc, act=(2.0, 3.2), rng=rng)
+
+    # rose templates
+    pal = [
+        (np.array([150, 72, 82]) / 255, np.array([230, 150, 158]) / 255),
+        (np.array([168, 140, 105]) / 255, np.array([238, 224, 188]) / 255),
+        (np.array([118, 52, 62]) / 255, np.array([208, 112, 118]) / 255),
+        (np.array([160, 80, 92]) / 255, np.array([240, 170, 172]) / 255),
+    ]
+    tmpl = [rose_template(np.random.default_rng(100 + k), 0.045 if k % 2 == 0 else 0.042, 16 + k % 3) for k in range(4)]
+    for idx, v in enumerate(roses):
+        pi = rng.choice(4, p=[0.38, 0.26, 0.2, 0.16])
+        T = tmpl[rng.integers(4)]
+        dark, light = pal[pi]
+        sc = 0.165 + 0.03 * rng.random()
+        fr = frame_of(v, rng.random() * TAU)
+        origin = DOME_C + v * (0.99 + 0.02 * rng.random())
+        P = origin + (T[0] * sc) @ fr
+        N = T[1] @ fr
+        col = mixc(dark, light, np.clip(T[2], 0, 1)) * (0.92 + 0.16 * rng.random())
+        cl.add(P, N, col, act=(1.9, 3.3), spark=0.01, rng=rng)
+
+    lt = lily_template(np.random.default_rng(77))
+    for idx, v in enumerate(lilies):
+        hero = idx == 0
+        sc = (0.40 if hero else 0.34) + 0.03 * rng.random()
+        v2 = v.copy() if hero else nrmz(v + rng.normal(0, 0.1, 3))
+        fr = frame_of(v2, (0.5 if hero else rng.random() * TAU))
+        origin = DOME_C + v2 * (1.03 if hero else 1.0)
+        P = origin + (lt[0] * sc) @ fr
+        N = lt[1] @ fr
+        cl.add(P, N, lt[2] * (0.95 + 0.1 * rng.random()), act=(2.2, 3.4), spark=0.02, rng=rng)
+    return cl.finish(), lilies
+
+
+def butterfly_points(rng, spacing=0.0042):
+    """local butterfly points: x right, y up; returns (side, pts2d, cols, part)"""
+    out = []
+    g = np.arange(0, 1.0001, spacing / 0.32)
+    X, Y = np.meshgrid(g, np.arange(-0.62, 0.62, spacing / 0.32))
+    def shape(Xs, Ys):
+        fore = (((Xs - 0.50) / 0.50) ** 2 + ((Ys - 0.34) / 0.34 - 0.0) ** 2 * 1.0 <= 1) & (Ys > 0.02 + 0.1 * (0.0)) | False
+        fore = ((Xs - 0.48) / 0.50) ** 2 + ((Ys - 0.30) / 0.36) ** 2 <= 1
+        hind = ((Xs - 0.30) / 0.34) ** 2 + ((Ys + 0.30) / 0.32) ** 2 <= 1
+        return fore, hind
+    fore, hind = shape(X, Y)
+    m = (fore | hind) & (X > 0.02)
+    px = X[m]; py = Y[m]
+    # edge distance estimate
+    ef = 1 - (((px - 0.48) / 0.50) ** 2 + ((py - 0.30) / 0.36) ** 2)
+    eh = 1 - (((px - 0.30) / 0.34) ** 2 + ((py + 0.30) / 0.32) ** 2)
+    ed = np.maximum(ef, eh)
+    inner = np.array([14, 70, 200]) / 255; mid = np.array([60, 160, 255]) / 255; edge = np.array([8, 16, 50]) / 255
+    c = mixc(inner, mid, smooth(0.05, 0.6, ed) * (0.4 + 0.6 * px))
+    c = mixc(c, edge, smooth(0.22, 0.04, ed))
+    vein = (np.sin((np.arctan2(py - 0.0, px + 0.05)) * 14) > 0.93) & (ed > 0.05)
+    c[vein] = c[vein] * 0.6 + np.array([140, 210, 255]) / 255 * 0.4
+    spots = (np.hypot(px - 0.75, py - 0.55) < 0.035) | (np.hypot(px - 0.82, py - 0.40) < 0.03)
+    c[spots] = np.array([220, 240, 255]) / 255
+    return px, py, c
