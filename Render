@@ -1,0 +1,468 @@
+import sys, os, math, re, subprocess, time
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from geom import *
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FW, FH = 1080, 1920
+RH = 1176            # render area height
+CELL = 4
+GW, GH = FW // CELL, RH // CELL
+DUR = 15.19
+FPS = 30
+D_CAM = 7.0
+
+# ------------------------------------------------------------------ scene
+cache = os.path.join(HERE, "scene.npz")
+if os.path.exists(cache):
+    z = np.load(cache)
+    S = {k: z[k] for k in z.files}
+else:
+    S, _ = build()
+    np.savez(cache, **S)
+P, N, C, ONE, ACT, SPARK = S["P"], S["N"], S["C"], S["one"], S["act"], S["spark"]
+NPTS = len(P)
+rng0 = np.random.default_rng(3)
+OFF = (np.array([-1.0, 0.1, -0.2]) + rng0.normal(0, 1, (NPTS, 3)) * np.array([0.55, 0.4, 0.4])).astype(np.float32)
+PHASE = rng0.random(NPTS).astype(np.float32)
+FLY = 0.6
+ASM_END = float(ACT.max()) + FLY
+
+BF = butterfly_points(np.random.default_rng(1))
+# dust
+rd = np.random.default_rng(11)
+ND = 5000
+D_EMIT = rd.random(ND) * 6.0
+D_NOISE = rd.normal(0, 1, (ND, 3))
+NA = 1800
+A_X0 = -2.2 - rd.random(NA) * 1.6
+A_Y = 0.3 + rd.normal(0, 0.55, NA)
+A_Z = rd.normal(0, 0.5, NA)
+A_V = 0.9 + 0.7 * rd.random(NA)
+A_PH = rd.random(NA) * TAU
+
+
+def ease(x):
+    x = np.clip(x, 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+# butterfly path (x, y) keyframes
+BK = np.array([
+    [-0.4, -2.0, 0.15], [0.5, -1.0, 0.35], [1.0, 0.25, 0.05], [1.5, 0.55, -0.1], [2.0, -0.85, 0.95], [3.0, -0.95, 0.85],
+    [4.0, 0.25, 1.30], [5.0, 0.70, 1.22], [6.0, 0.97, 1.15], [7.2, 1.9, 1.3], [11.8, 1.9, 1.6], [12.8, 0.7, 1.6],
+    [13.6, -0.1, 1.40], [14.2, -0.16, 1.29], [16.0, -0.16, 1.28]])
+
+
+def bf_pos(t):
+    x = np.interp(t, BK[:, 0], BK[:, 1]); y = np.interp(t, BK[:, 0], BK[:, 2])
+    y = y + 0.05 * np.sin(t * 5.3) * (1 if t < 13.8 else 0.2)
+    return np.array([x, y, 1.35])
+
+
+def flap(t):
+    f = 4.5 if t < 13.9 else 1.4
+    return 0.15 + 0.85 * abs(math.cos(math.pi * f * t))
+
+
+# ------------------------------------------------------------------ camera
+S_FULL = 450.0; T_FULL = np.array([0, 0.12, 0.0]); PITCH_FULL = 0.20
+S_HERO = 1180.0; T_HERO = DOME_C + HERO_AXIS * 1.05 + np.array([0.02, -0.02, 0]); PITCH_HERO = math.asin(0.5)
+
+
+def zoom_w(t):
+    if t < 4.7: return 0.0
+    if t < 7.6: return ease((t - 4.7) / 2.9) ** 1.25
+    if t < 11.2: return 1.0
+    if t < 13.4: return 1 - ease((t - 11.2) / 2.2)
+    return 0.0
+
+
+def camera(t):
+    w = zoom_w(t)
+    logS = (1 - w) * math.log(S_FULL) + w * math.log(S_HERO)
+    wt = ease(w)
+    T = (1 - wt) * T_FULL + wt * T_HERO
+    pitch = (1 - wt) * PITCH_FULL + wt * PITCH_HERO
+    yaw = 0.16 * math.sin(t * 0.8) * (1 - wt) + wt * 0.14 * math.sin((t - 7.6) * 0.85 + 0.4)
+    drift = wt * np.array([0.05 * math.sin(t * 0.7), 0.04 * math.cos(t * 0.6), 0])
+    return math.exp(logS), T + drift, yaw, pitch
+
+
+def rotmat(yaw, pitch):
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+    Rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]])
+    return Rx @ Ry
+
+
+LIGHT = np.array([-0.35, 0.55, 0.75]); LIGHT /= np.linalg.norm(LIGHT)
+DUST = np.array([200, 218, 255]) / 255
+
+
+def project(Pw, T, R, Sc):
+    v = (Pw - T) @ R.T
+    per = D_CAM / (D_CAM - v[:, 2])
+    sx = GW / 2 + Sc * v[:, 0] * per / CELL
+    sy = GH / 2 - Sc * v[:, 1] * per / CELL
+    return sx, sy, v[:, 2]
+
+
+def splat(img, sx, sy, z, col, k):
+    ix = np.floor(sx).astype(np.int32); iy = np.floor(sy).astype(np.int32)
+    ok = (ix > -k) & (ix < GW + k) & (iy > -k) & (iy < GH + k)
+    ix, iy, z, col = ix[ok], iy[ok], z[ok], col[ok]
+    o = np.argsort(z, kind="stable")
+    ix, iy, col = ix[o], iy[o], col[o]
+    offs = [(dx - (k - 1) // 2, dy - (k - 1) // 2) for dy in range(k) for dx in range(k)]
+    X = np.stack([ix + dx for dx, dy in offs], 1); Y = np.stack([iy + dy for dx, dy in offs], 1)
+    m = (X >= 0) & (X < GW) & (Y >= 0) & (Y < GH)
+    idx = (Y * GW + X)[m]
+    cc = np.repeat(col[:, None, :], len(offs), 1)[m]
+    flat = img.reshape(-1, 3)
+    flat[idx] = cc
+
+
+def render_cells(t):
+    Sc, T, yaw, pitch = camera(t)
+    R = rotmat(yaw, pitch)
+    img = np.zeros((GH, GW, 3), np.float32)
+    spacing_px = 0.0072 * Sc
+    k = int(max(1, math.ceil(spacing_px / CELL * 1.02)))
+    # ---- state
+    prog = np.clip((t - ACT) / FLY, 0, 1)
+    act = prog > 0
+    idx = np.nonzero(act)[0]
+    pr = prog[idx]
+    pos = P[idx].copy()
+    fl = pr < 1
+    if fl.any():
+        e = ease(pr[fl])
+        pos[fl] += OFF[idx[fl]] * ((1 - e) ** 2)[:, None] * 1.0
+    nrm = N[idx]
+    # shading
+    nv = nrm @ R.T
+    d = nv @ LIGHT
+    one = ONE[idx]
+    dd = np.where(one, np.maximum(d, 0) * 0.9 + 0.12 * np.abs(d), np.abs(d))
+    shade = 0.36 + 0.80 * dd
+    col = C[idx] * shade[:, None]
+    # sparkle
+    sp = SPARK[idx]
+    tw = np.sin(TAU * (t * 0.8 + PHASE[idx])) > 0.985
+    col[sp & tw] = [1, 0.95, 0.97]
+    # back culling of one-sided
+    back = one & (nv[:, 2] < -0.08)
+    # dust blend for in-flight
+    col[fl] = mixc(np.tile(DUST * 0.8, (int(fl.sum()), 1)), col[fl], ease(pr[fl]) ** 1.2)
+    sx, sy, vz = project(pos, T, R, Sc)
+    keep = ~back
+    kass = keep & ~fl
+    kfl = keep & fl & (PHASE[idx] < 0.22)
+    # butterfly
+    bx, by, bc = BF
+    bp = bf_pos(t)
+    fa = flap(t)
+    vel = (bf_pos(t + 0.05) - bf_pos(t - 0.05))
+    tilt = float(np.clip(vel[0] * 0.2, -0.5, 0.5))
+    rollb = float(np.clip(-vel[0] * 0.15, -0.5, 0.5))
+    BW = 0.30
+    wings = []
+    for side in (-1, 1):
+        lx = side * bx * fa * BW
+        ly = by * BW
+        lz = np.abs(bx) * math.sin(math.acos(min(fa, 1))) * BW * 0.9
+        wings.append(np.stack([lx, ly, lz], 1))
+    wl = np.concatenate(wings)
+    wc = np.concatenate([bc, bc])
+    # body
+    tb = np.linspace(-0.45, 0.35, 90)[:, None] * BW
+    body = np.concatenate([np.random.default_rng(0).normal(0, 0.006, (90, 1)), tb, np.random.default_rng(1).normal(0, 0.006, (90, 1)) + 0.01], 1)
+    wl = np.concatenate([wl, body]); wc = np.concatenate([wc, np.tile([0.05, 0.05, 0.1], (90, 1))])
+    ca, sa = math.cos(tilt), math.sin(tilt); cr, sr = math.cos(rollb), math.sin(rollb)
+    Rz = np.array([[cr, -sr, 0], [sr, cr, 0], [0, 0, 1]]); Ryb = np.array([[ca, 0, sa], [0, 1, 0], [-sa, 0, ca]])
+    wl = wl @ (Rz @ Ryb).T
+    # butterfly lives in world: keep it facing camera => rotate by inverse view rotation
+    wl = wl @ R + bp
+    wsh = np.full(len(wl), 1.0)
+    wcol = wc * 1.0
+    bsx, bsy, bz = project(wl, T, R, Sc)
+    show_bf = (t < 7.4) or (t > 11.8)
+    # ---- draw assembled
+    if show_bf:
+        allx = np.concatenate([sx[kass], bsx]); ally = np.concatenate([sy[kass], bsy]); allz = np.concatenate([vz[kass], bz + 0.2])
+        allc = np.concatenate([col[kass], wcol])
+    else:
+        allx, ally, allz, allc = sx[kass], sy[kass], vz[kass], col[kass]
+    splat(img, allx, ally, allz, allc, k)
+    # ---- in-flight + dust (k=1)
+    ex, ey, ez, ec = [sx[kfl]], [sy[kfl]], [vz[kfl]], [col[kfl]]
+    if t < 6.5:
+        age = t - D_EMIT
+        m = (age > 0) & (age < 1.5)
+        bpp = np.stack([bf_pos(float(e)) for e in D_EMIT[m]]) if m.any() else np.zeros((0, 3))
+        dp = bpp + D_NOISE[m] * (0.04 + 0.28 * age[m])[:, None] + np.array([0.15, 0, 0]) * age[m][:, None]
+        fade = (1 - age[m] / 1.5)
+        dsx, dsy, dz = project(dp, T, R, Sc)
+        ex.append(dsx); ey.append(dsy); ez.append(dz + 1); ec.append(DUST[None] * (0.4 + 0.6 * fade[:, None]) * (0.5 + 0.5 * np.sin(PHASE[:m.sum() % len(PHASE)].mean() + 1)))
+    if t < 3.8:
+        env = ease(1 - (t - 2.5) / 1.3) if t > 2.5 else 1.0
+        x = A_X0 + A_V * t * 1.3
+        y = A_Y + 0.25 * np.sin(A_PH + t * 1.8) + 0.08 * (x * 0.5)
+        ap = np.stack([x, y, A_Z], 1)
+        asx, asy, az = project(ap, T, R, Sc)
+        vis = (x < 2.0) & (rd.random(NA) < env)
+        ex.append(asx[vis]); ey.append(asy[vis]); ez.append(az[vis] + 1)
+        ec.append(np.tile(DUST * 0.75, (int(vis.sum()), 1)) * (0.5 + 0.5 * np.sin(A_PH[vis] * 3 + t * 6)[:, None]))
+    ex = np.concatenate(ex); ey = np.concatenate(ey); ez = np.concatenate(ez); ec = np.concatenate(ec)
+    if len(ex):
+        splat(img, ex, ey, ez, ec, 1)
+    return np.clip(img * 255, 0, 255).astype(np.uint8)
+
+
+# ------------------------------------------------------------------ texture
+TEX = np.ones((CELL, CELL), np.float32)
+TEX[CELL - 1, :] = 0.84
+TEX[:, CELL - 1] = 0.84
+TEX[0, :] *= 1.05
+TEXT = np.tile(TEX, (GH, GW))[..., None]
+
+
+def to_pixels(cells):
+    up = np.repeat(np.repeat(cells, CELL, 0), CELL, 1).astype(np.float32)
+    return np.clip(up * TEXT, 0, 255).astype(np.uint8)
+
+
+# ------------------------------------------------------------------ code text
+A_LINES = r'''for layer, (corners, turn, gap) in enumerate(((5, 0.2, 0.0), (6, 0.75, 0.09))):
+    a = np.linspace(0, TAU, int(TAU * 2.5 / spacing), endpoint=False)[None]
+    s = np.linspace(0, 1, int(6.4 / spacing))[:, None]
+    wedge = np.abs(((a / TAU * corners + turn) % 1.0) * 2 - 1)
+    q = s * (0.84 + (0.25 - 0.05 * layer) * wedge ** 1.2)
+    fold = np.sin(a * corners * 3 + 1.4 * layer) * 0.5 * np.sin(a * corners * 5 + 2.0)
+    r = np.interp(q, stops, radii) + gap * smoothstep(0.2, 0.8, q)
+    r = r * (1 + 0.040 * fold * smoothstep(0.02, 0.35, q) * (1 - 0.45 * q) + 0.05 * fold * wedge ** 1.2)
+    y = np.interp(q, stops, heights) - 0.10 * layer * smoothstep(0.3, 0.9, q)
+    grid = np.stack([r * np.sin(a), y, r * np.cos(a)], axis=-1)
+    tone = 0.62 + 0.10 * fold + 0.22 * smoothstep(0.35, 1.0, s) - 0.45 * np.exp(-((q - 0.14) / 0.06) ** 2)
+    color = mix(rgb(PAPER_DARK), rgb(PAPER_LIGHT), np.clip(tone, 0, 1))
+    color = mix(color, rgb((255, 226, 232)), 0.75 * smoothstep(0.975, 0.99, s))
+    nrm = sheet_normals(grid)
+    order = spread_order(*grid.shape[:2])
+    keep = (order * 7.0) % 1.0 < 1.15 * r / 2.9
+    for rows in np.array_split(np.arange(grid.shape[0]), 14):
+        for cols in np.array_split(np.arange(grid.shape[1]), 24):
+            part = np.ix_(rows, cols)
+            mask = keep[part]
+            points.add(grid[part][mask], nrm[part][mask], color[part][mask], PAPER_M, order[part][mask])
+            middle = a[0, cols].mean()
+            inner = q[part].mean() < 0.70
+            points.close((math.sin(middle), 0.0, math.cos(middle)) if inner else (0.0, 0.0, 0.0), -0.15)'''.split("\n")
+B_LINES = r'''def build_rose(points: Points, axis, light, dark, spin, spacing, lily_dirs, kept: list[np.ndarray]) -> None:
+    frame = flower_frame(axis, spin)
+    origin = DOME_CENTER + axis * 1.60
+    petals = 17
+    for k in range(petals):
+        q = k / (petals - 1)
+        reach = ROSE_SIZE * (0.95 + 0.22 * q)
+        span = 1.35 - 0.50 * q
+        ns = max(6, int(0.75 * reach / spacing))
+        nu = max(6, int(2 * span * ROSE_SIZE * (0.25 + 0.75 * q) / spacing))
+        s = np.linspace(0.25, 1.0, ns)[:, None]
+        u = np.linspace(-1, 1, nu)[None]
+        lean = math.radians(3 + 62 * q ** 1.15)
+        curl = 0.55 * q * smoothstep(0.62, 1.0, s)
+        edge = 1.0 - 0.20 * np.abs(u) ** 2.6
+        radius = 0.035 + 0.11 * q + reach * s * edge * math.sin(lean) * 0.80 + 0.11 * curl + 0.03 * u * (1 - 0.4 * q)
+        height = reach * s * edge * math.cos(lean) - (1.0 - 0.12 * q) * 0.09 * curl + 0.06 * (1 - q)
+        angle = GOLDEN * k + u * span
+        local = np.stack([radius * np.cos(angle), height, radius * np.sin(angle)], axis=-1)
+        pos = origin + local @ frame
+        tone = smoothstep(0.62, 1.0, s) * (0.85 + 0.15 * q) + 0.08 * math.sin(k * 2.1)
+        color = mix(rgb(dark), rgb(light), np.clip(tone, 0, 1))
+        cover = (normalize(pos - DOME_CENTER) @ lily_dirs.T).max(axis=1)
+        color = color * (1.0 - 0.45 * smoothstep(0.70, 1.22, radius / ROSE_SIZE))
+        color = mix(color, rgb(light), 0.30 * smoothstep(0.9, 1.0, s) * edge)
+        nrm = sheet_normals(pos)
+        keep = np.ones(pos.shape[:2], bool)
+        keep = keep & (cover < 0.88)[..., None] if cover.ndim == 1 else keep
+        points.add(pos[keep], nrm[keep], color[keep], ROSE_M, spread_order(*pos.shape[:2])[keep])
+        kept.append(pos[keep])'''.split("\n")
+
+KW = {"def", "for", "in", "if", "else", "return", "None", "import", "lambda"}
+FONT_CODE = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 20)
+FONT_HDR = ImageFont.truetype("/usr/share/fonts/opentype/inter/Inter-Medium.otf", 34)
+FONT_LBL = ImageFont.truetype("/usr/share/fonts/opentype/inter/Inter-Medium.otf", 26)
+CW = 12.04
+COL_DEF = (222, 222, 222); COL_KW = (238, 104, 128); COL_NUM = (240, 226, 168); COL_FN = (244, 232, 170); COL_LN = (120, 120, 120)
+WRAP = 73
+
+
+def tokenize(line):
+    """-> list of colors per char"""
+    cols = [COL_DEF] * len(line)
+    for m in re.finditer(r"[A-Za-z_][A-Za-z_0-9]*|\d+\.?\d*", line):
+        w = m.group()
+        c = None
+        if w in KW: c = COL_KW
+        elif w[0].isdigit(): c = COL_NUM
+        if c:
+            for i in range(m.start(), m.end()): cols[i] = c
+    m = re.match(r"\s*def (\w+)", line)
+    if m:
+        for i in range(m.start(1), m.end(1)): cols[i] = COL_FN
+    m = re.search(r"-> None", line)
+    if m:
+        for i in range(m.start() + 3, m.end()): cols[i] = COL_NUM
+    return cols
+
+
+def wrap(line):
+    """split a logical line into visual chunks [(start,end,indent_extra)]"""
+    ind = len(line) - len(line.lstrip())
+    out = []; i = 0; first = True
+    while i < len(line):
+        width = WRAP - (0 if first else ind + 4)
+        if len(line) - i <= width:
+            out.append((i, len(line), first)); break
+        j = line.rfind(" ", i + 1, i + width + 1)
+        if j <= i: j = i + width
+        out.append((i, j + 1, first)); i = j + 1; first = False
+    return out or [(0, 0, True)]
+
+
+LOG = []  # (number or None, text)
+n = 315
+pre_idx = len(A_LINES)
+for l in A_LINES:
+    LOG.append((n, l)); n += 1
+LOG.append((None, ""))
+n = 238
+for l in B_LINES:
+    LOG.append((n, l)); n += 1
+LOG.append((n, ""))
+PRE = 12  # lines of A already typed at t=0
+# char schedule
+SEQ = []  # (log index, char count)
+total = 0
+for i, (_, l) in enumerate(LOG):
+    if i < PRE: continue
+    total += len(l) + 1
+T0, T1 = 0.05, 15.0
+CPS = total / (T1 - T0)
+STARTS = []
+acc = 0
+for i, (_, l) in enumerate(LOG):
+    STARTS.append(acc)
+    if i >= PRE: acc += len(l) + 1
+    # jump pause between segments
+VIS = [wrap(l) for _, l in LOG]
+TOK = [tokenize(l) for _, l in LOG]
+LH = 29
+CODE_TOP = 1262
+CODE_BOT = 1858
+X_NUM = 68
+X_CODE = 128
+
+
+def typed_state(t):
+    """returns count of chars typed since start"""
+    return max(0.0, (t - T0) * CPS)
+
+
+def draw_code(dr, t):
+    typed = typed_state(t)
+    # find cursor logical line / char
+    ci = PRE; cc = 0
+    rem = typed
+    for i in range(PRE, len(LOG)):
+        L = len(LOG[i][1]) + 1
+        if rem >= L and i < len(LOG) - 1:
+            rem -= L; ci = i + 1; cc = 0
+        else:
+            ci = i; cc = int(min(rem, len(LOG[i][1]))); break
+    # build visual rows up to cursor
+    rows = []  # (num, text_chars, colors, indent, y_row_index)
+    for i in range(0, ci + 1):
+        num, l = LOG[i]
+        vis = VIS[i]
+        full = len(l) if i < ci else cc
+        ind = len(l) - len(l.lstrip())
+        for (a, b, first) in vis:
+            if a > full and not (a == 0 and first): break
+            seg = l[a:min(b, full)]
+            cols = TOK[i][a:min(b, full)]
+            rows.append((num if first else None, seg, cols, 0 if first else ind + 4, a))
+    cur_row = len(rows) - 1
+    cur_x = X_CODE + CW * (rows[-1][3] + len(rows[-1][1]))
+    # scroll so that the cursor row sits at bottom
+    y_cur = CODE_BOT
+    for ri, (num, seg, cols, indent, a) in enumerate(rows):
+        y = y_cur - (cur_row - ri) * LH
+        if y < CODE_TOP - 40: continue
+        fade = float(np.clip((y - (CODE_TOP + 8)) / 70.0, 0, 1))
+        if fade <= 0: continue
+        if num is not None:
+            dr.text((X_NUM + 3 * 12 - len(str(num)) * 12, y), str(num), font=FONT_CODE, fill=tuple(int(c * fade) for c in COL_LN), anchor="lm")
+        x = X_CODE + CW * indent
+        # draw in runs of same color
+        i = 0
+        while i < len(seg):
+            j = i
+            while j < len(seg) and cols[j] == cols[i]: j += 1
+            dr.text((x + CW * i, y), seg[i:j], font=FONT_CODE, fill=tuple(int(c * fade) for c in cols[i]), anchor="lm")
+            i = j
+    # cursor
+    if int(t * 2.2) % 2 == 0 or True:
+        dr.rectangle([cur_x + 1, y_cur - 11, cur_x + 4, y_cur + 12], fill=(235, 235, 235))
+
+
+def timer_str(t):
+    v = max(0, int(math.floor(14.99 - t)))
+    return f"0:{v:02d}"
+
+
+def compose(t):
+    cells = render_cells(t)
+    px = to_pixels(cells)
+    frame = np.zeros((FH, FW, 3), np.uint8)
+    frame[:RH] = px
+    im = Image.fromarray(frame)
+    dr = ImageDraw.Draw(im)
+    # header with soft shadow
+    for dx, dy in ((2, 2), (1, 1)):
+        dr.text((56 + dx, 235 + dy), "halilcolak.dev", font=FONT_HDR, fill=(0, 0, 0), anchor="lm")
+        dr.text((1024 + dx, 235 + dy), timer_str(t), font=FONT_HDR, fill=(0, 0, 0), anchor="rm")
+    dr.text((56, 235), "halilcolak.dev", font=FONT_HDR, fill=(255, 255, 255), anchor="lm")
+    dr.text((1024, 235), timer_str(t), font=FONT_HDR, fill=(255, 255, 255), anchor="rm")
+    dr.text((56, 1213), "halilcolak.dev", font=FONT_LBL, fill=(236, 236, 236), anchor="lm")
+    draw_code(dr, t)
+    return np.asarray(im)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "test":
+        out = sys.argv[2]
+        os.makedirs(out, exist_ok=True)
+        for t in [float(x) for x in sys.argv[3:]]:
+            t0 = time.time()
+            f = compose(t)
+            Image.fromarray(f).save(os.path.join(out, f"t{t:05.2f}.png"))
+            print(t, round(time.time() - t0, 2), "s")
+    else:
+        a, b, outfile = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+        tmp = outfile.replace(".mp4", ".tmp.mp4")
+        cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{FW}x{FH}", "-r", str(FPS), "-i", "-",
+               "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-r", str(FPS), tmp]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        for i in range(a, b):
+            p.stdin.write(compose(i / FPS).tobytes())
+        p.stdin.close()
+        if p.wait() == 0:
+            os.rename(tmp, outfile)
+            print("done", outfile)
+        else:
+            sys.exit(1)
